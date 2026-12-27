@@ -15,6 +15,7 @@ from asyncio.subprocess import Process
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from fnmatch import fnmatch
+from functools import partial
 from logging import debug
 from pathlib import Path
 
@@ -149,6 +150,11 @@ async def filter_bytes(
     return Command(command, proc)
 
 
+# A worker may fail before it reaches the remaining items. Create each
+# coroutine only when a worker is ready to await it.
+type WorkItem = Callable[[], Awaitable[None]]
+
+
 class Tree:
     """The state that is constant for a whole invocation of Nancy.
 
@@ -177,7 +183,7 @@ class Tree:
     update_newer: bool
     extant_files: dict[Path, os.stat_result]
     output_files: set[Path]
-    work_queue: asyncio.Queue[Awaitable]
+    work_queue: asyncio.Queue[WorkItem]
 
     def __init__(
         self,
@@ -299,9 +305,11 @@ class Tree:
             os.makedirs(output_dir, exist_ok=True)
             for child in os.listdir(self.input / obj):
                 if self.match_patterns(child):
-                    self.work_queue.put_nowait(self.process_path(obj / child))
+                    self.work_queue.put_nowait(partial(self.process_path, obj / child))
         elif (self.input / obj).is_file():
-            self.work_queue.put_nowait(self.process_file(obj, self.update_newer))
+            self.work_queue.put_nowait(
+                partial(self.process_file, obj, self.update_newer)
+            )
         else:
             raise ValueError(f"'{obj}' is not a file or directory")
 
@@ -321,8 +329,10 @@ class Tree:
                     task = tg.create_task(worker(i, self.work_queue))
                     background_tasks.add(task)
                     task.add_done_callback(background_tasks.discard)
-                await self.work_queue.join()
-                self.work_queue.shutdown()
+                try:
+                    await self.work_queue.join()
+                finally:
+                    self.work_queue.shutdown(immediate=True)
         except BaseExceptionGroup as e:
             raise e.exceptions[0]
 
@@ -730,7 +740,7 @@ class RunMacros(Macros):
         return await filter_bytes(expanded_input, exe_path, args[1:]), inputs
 
 
-async def worker(i: int, queue: asyncio.Queue[Awaitable]):
+async def worker(i: int, queue: asyncio.Queue[WorkItem]):
     while True:
         try:
             process = await queue.get()
@@ -738,7 +748,7 @@ async def worker(i: int, queue: asyncio.Queue[Awaitable]):
             return
         debug(f"worker {i} got task {process}")
         try:
-            await process
+            await process()
         finally:
             queue.task_done()
 
