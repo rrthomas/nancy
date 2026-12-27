@@ -25,7 +25,7 @@ from testutils import (
     tree_mtimes,
 )
 
-from nancy import Pattern, main
+from nancy import Pattern, Tree, main
 
 
 tests_dir = Path(__file__).parent.resolve() / "test-files"
@@ -36,6 +36,21 @@ define_chdir_fixture("chtestdir", tests_dir, __name__)
 async def test_whole_tree(chtestdir) -> None:
     await passing_test("webpage-src", "webpage-expected")
     check_links("webpage-expected", "index.html")
+
+
+async def test_worker_error_discards_pending_files(tmp_path: Path) -> None:
+    src = tmp_path / "src"
+    src.mkdir()
+    for name in ("one.nancy.txt", "two.nancy.txt"):
+        (src / name).write_text("$unknown")
+    tree = Tree(src, tmp_path / "out", [])
+
+    # With one worker, the second file is still queued when the first fails.
+    with mock.patch.object(tree, "process_file", wraps=tree.process_file) as process:
+        with pytest.raises(ValueError, match="no such macro"):
+            await tree.process(1)
+        process.assert_called_once()
+    assert tree.work_queue.empty()
 
 
 async def test_part_tree(chtestdir) -> None:
