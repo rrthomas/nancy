@@ -11,7 +11,6 @@ import shutil
 import stat
 import sys
 import warnings
-from asyncio.subprocess import Process
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from fnmatch import fnmatch
@@ -114,16 +113,10 @@ def command_to_str(
     return b"$" + name + args_string + input_string
 
 
-@dataclass
-class Command:
-    command: str
-    process: Process
-
-
 async def filter_bytes(
     input: bytes | None, exe_path: Path, exe_args: list[bytes]
-) -> Command:
-    """Start an external command passing `input` on stdin.
+) -> bytes:
+    """Run an external command passing `input` on stdin.
 
     Args:
         input (Optional[bytes]): passed to `stdin`
@@ -141,13 +134,14 @@ async def filter_bytes(
         stdin=asyncio.subprocess.PIPE if input is not None else None,
         stderr=asyncio.subprocess.PIPE,
     )
-    if input is not None:
-        assert proc.stdin is not None
-        proc.stdin.write(input)
-    command = str(exe_path)
-    if len(exe_args) > 0:
-        command += f" {str(b' '.join(exe_args))}"
-    return Command(command, proc)
+    stdout_data, stderr_data = await proc.communicate(input)
+    if proc.returncode != 0:
+        command = str(exe_path)
+        if exe_args:
+            command += f" {str(b' '.join(exe_args))}"
+        print(stderr_data.decode("iso-8859-1"), file=sys.stderr)
+        raise ValueError(f"Error code {proc.returncode} running: {command}")
+    return stdout_data
 
 
 # A worker may fail before it reaches the remaining items. Create each
@@ -363,7 +357,6 @@ class Tree:
 
 
 type Expansion = tuple[bytes, set[Path]]
-type CommandExpansion = tuple[Command | bytes, set[Path]]
 
 
 class Expand:
@@ -517,7 +510,7 @@ class Expand:
         name: bytes,
         args: list[bytes] | None,
         input: bytes | None,
-    ) -> CommandExpansion:
+    ) -> Expansion:
         debug(f"do_macro {command_to_str(name, args, input)}")
         name_str = name.decode("iso-8859-1")
         inputs = set()
@@ -532,13 +525,11 @@ class Expand:
             input, input_inputs = await self.expand_arg(input)
             inputs.update(input_inputs)
         macro: (
-            Callable[[list[bytes] | None, bytes | None], Awaitable[CommandExpansion]]
-            | None
+            Callable[[list[bytes] | None, bytes | None], Awaitable[Expansion]] | None
         ) = getattr(self._macros, name_str, None)
         if macro is None:
             raise ValueError(f"no such macro '${name_str}'")
-        e = macro(args, input)
-        expanded, macro_inputs = await e
+        expanded, macro_inputs = await macro(args, input)
         inputs.update(macro_inputs)
         return expanded, inputs
 
@@ -555,11 +546,12 @@ class Expand:
 
         startpos = 0
         inputs = set()
-        expansions: list[tuple[int, int, bytes | Command]] = []
+        expanded: list[bytes] = []
         while True:
             res = MACRO_REGEX.search(text, startpos)
             if res is None:
                 break
+            expanded.append(text[startpos : res.start()])
             debug(f"match: {res} {res.end()}")
             escaped = res[1]
             name = res[2]
@@ -579,25 +571,8 @@ class Expand:
             else:
                 output, macro_inputs = await self.do_macro(name, args, input)
                 inputs.update(macro_inputs)
-            expansions.append((res.start(), startpos, output))
-
-        expanded: list[bytes] = []
-        last_nextpos = 0
-        for startpos, nextpos, e in expansions:
-            expanded.append(text[last_nextpos:startpos])
-            if isinstance(e, bytes):
-                expanded.append(e)
-            else:
-                stdout_data, stderr_data = await e.process.communicate()
-                assert e.process.returncode is not None
-                expanded.append(stdout_data)
-                if e.process.returncode != 0:
-                    print(stderr_data.decode("iso-8859-1"), file=sys.stderr)
-                    raise ValueError(
-                        f"Error code {e.process.returncode} running: {e.command}"
-                    )
-            last_nextpos = nextpos
-        expanded.append(text[last_nextpos:])
+            expanded.append(output)
+        expanded.append(text[startpos:])
 
         debug(f"expanded is now: {expanded}")
         debug(f"expand found inputs {inputs}")
@@ -712,9 +687,7 @@ class Macros:
         )
         return strip_final_newline(output), inputs
 
-    async def run(
-        self, args: list[bytes] | None, input: bytes | None
-    ) -> CommandExpansion:
+    async def run(self, args: list[bytes] | None, input: bytes | None) -> Expansion:
         if args is None:
             raise ValueError("$run needs at least one argument")
         debug(command_to_str(b"run", args, input))
@@ -724,9 +697,7 @@ class Macros:
 
 
 class RunMacros(Macros):
-    async def run(
-        self, args: list[bytes] | None, input: bytes | None
-    ) -> CommandExpansion:
+    async def run(self, args: list[bytes] | None, input: bytes | None) -> Expansion:
         if args is None:
             raise ValueError("$run needs at least one argument")
         debug(command_to_str(b"run", args, input))
