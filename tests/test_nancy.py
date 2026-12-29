@@ -5,6 +5,7 @@
 Released under the GPL version 3, or (at your option) any later version.
 """
 
+import asyncio
 import os
 import shutil
 import socket
@@ -51,6 +52,52 @@ async def test_worker_error_discards_pending_files(tmp_path: Path) -> None:
             await tree.process(1)
         process.assert_called_once()
     assert tree.work_queue.empty()
+
+
+@pytest.mark.parametrize("jobs", [1, 2])
+async def test_run_respects_jobs(tmp_path: Path, jobs: int) -> None:
+    src = tmp_path / "src"
+    src.mkdir()
+    (src / "tool.in").touch()
+    for name in ("one", "two"):
+        (src / f"{name}.nancy.txt").write_bytes(b"$run(tool.in,A)-$run(tool.in,B)")
+
+    active = peak = 0
+
+    async def start(exe: Path, arg: bytes, **kwargs):
+        nonlocal active, peak
+        active += 1
+        peak = max(peak, active)
+
+        async def communicate(input=None):
+            nonlocal active
+            await asyncio.sleep(0)  # Let another worker start a command.
+            active -= 1
+            return arg, b""
+
+        return mock.Mock(communicate=communicate, returncode=0)
+
+    out = tmp_path / "out"
+    with mock.patch("asyncio.create_subprocess_exec", start):
+        await Tree(src, out, []).process(jobs)
+    assert peak == jobs
+    assert active == 0
+    for name in ("one", "two"):
+        assert (out / f"{name}.txt").read_bytes() == b"A-B"
+
+
+async def test_failed_run_stops_expansion(tmp_path: Path) -> None:
+    src = tmp_path / "src"
+    src.mkdir()
+    (src / "tool.in").touch()
+    (src / "one.nancy.txt").write_bytes(b"$run(tool.in,A)$run(tool.in,B)")
+
+    with mock.patch("asyncio.create_subprocess_exec") as start:
+        start.return_value.returncode = 7
+        start.return_value.communicate.return_value = b"", b"failed"
+        with pytest.raises(ValueError, match="Error code 7 running: .*tool.in.*A"):
+            await Tree(src, tmp_path / "out", []).process(1)
+        start.assert_awaited_once()
 
 
 async def test_part_tree(chtestdir) -> None:
